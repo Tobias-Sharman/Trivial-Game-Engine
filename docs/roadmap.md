@@ -3,56 +3,77 @@
 ## Main roadmap
 
 - Documentation update and create new documentation
+  - Clean up roadmap too
 
-- Memory Allocator
-  - Arenas allocator
-  - general allocator
-    - small   <= 8 KiB   per-thread bins over 64 KiB pages, remote free lists
-    - medium  <= 512 KiB TLSF over boundary tags, one pool per segment
-    - large   > 512 KiB  page granular spans, multi segment runs above 2 MiB
-  - Debug layer
-  - Migrate heap allocation that is not tied to a data type I will later replace
-    - `Engine`'s main `Thread`, `ParkingLot` and `TaskSystem`
-    - `TaskPayload`'s heap stored callables
-    - `HeapArray`'s storage
+- Expand assertion and assume macros and finish clang tools version increase
 
-- Expand assertion and assume macros
-
-- RW Lock (see about using for helping moves, e.g. custom vector)
-
-- Proper test and benchmarking framework
-  - Benchmark allocator, probably against mimalloc and jemalloc
-  - Sanitiser presets alongside `debug-tsan`: UBSan (cheap, broadly useful) and
-  ASan (needs poisoning annotations in the engine allocators to see inside
-  them)
-
-- First party parallel running tasks
-
-- Proper automatic handle release, mark a flag on destruction (i.e. not some
-reference counted form)
-  - Add `TRIVIAL_LIFETIMEBOUND` to `Task<T>::getResult()`
-  - Add `[[clang::trivial_abi]]` to `Task<T>`
-
-- Clang thread safety analysis (`-Wthread-safety`)
-  - Mark the lock types (`capability`, `scoped_lockable` on LockGuard)
-  - Mark lock and unlock functions (`acquire`/`release`/`try_acquire`)
-  - Mark shared members (`guarded_by`) and functions that need a lock held or
-  not held (`requires`/`excludes`)
-  - Opt out with `no_thread_safety_analysis` where it can't follow the
-  locking (locks crossing functions, ParkingLot bucket callbacks, atomics),
-  or reshape those functions so it can
+- Task system update
+  - Drop the prerequisite list entirely and keep an atomic remaining
+  prerequisite count (start it at the count plus one, linking then removing the
+  extra one, so a prerequisite completing during creation can't double or miss
+  the ready)
+    - Drop the help walk in `tryHelpComplete` with it, waiting helps by running
+    any ready work - should be noted in the task system docs to wait on all
+    prerequisites as wait will still try to run all of the tasks in it
+    - Drop the debug cycle check, as prerequisites only exist at launch so the
+    graph can't loop, a debug system can be added back ad hoc later
+  - Dependants as a lock free list closed on completion, dropping the slot lock
+  and the per completion vector
+  - Drop the claim step, the queue pop is the ownership once the help walk is
+  gone
+  - Reset and reuse the slots rather than construct and destroy, merging the
+  task slot and state, at 128 bytes with the payload inline size maxed out to
+  fit
+    - Reorder the members, review the packed field (`uint32_t` to drop the shift
+    casts) and use the bits helpers (`extractBits`/`insertBits`) for it
+    - Reduce the scope handle size in `TaskLaunchOptions`
+    - Check the slot's cache layout (hot fields on one line, slots on line
+    boundaries)
+  - Packed 64 bit handle, index bits from the max task count macro and the
+  generation taking the rest, all adjustable through macros
+  - Per worker cache of free task indices, refilled and returned in batches
+  - Tasks launched on a worker go onto its own deque by reading the current
+  thread, other threads use the injection queue (no worker deque for them, they
+  only take worker work to help their own waits)
+  - Custom Chase-Lev deque for the worker queues
+  - First party parallel for: one task and handle with a parallel flag, on
+  ready its chunks go to the queues as items holding the handle and a chunk
+  index in place of the generation, each completed chunk decrements the slot's
+  remaining counter and the last completes the task
+    - Chunks sized around cache sizes with a max chunk count
+    - Consider a predictable branch on the flag with the chunk path out of line
 
 - Fibre backing to task system with context switching
   - Context switching at defined points not from outside the running thread
     - Keeps it clean and consistent, and switching from outside would be more of
     an anti-pattern
+  - Per worker ready queues per priority with a non empty bitmask, highest
+  priority first
+  - Started fibres stay on their thread, with the owner kept explicit
+  - Debug checks: thread pointer unchanged on resume, wait cycles, fibre pool
+  exhaustion
+  - Consider fibre local storage, only if the other paths can be kept at no cost
+  - Ensure support for shadow stacks on fibre switching when enabled
+  - Flag for fibres that are safe to move, so other threads can pick them up
+    - Started fibres stay on their thread for now; the safe to move ones would
+    later go in a separate store other threads are free to grab from
+  - Different stack sizes with a flag for tasks that are big and maybe debug
+  reads on memory used for each task - mainly for care of tasks wanting to run
+  on the same stack because there is no space on the worker dequeue for nested
+  task dispatch
+
+- After the fibre update
+  - `TaskSystem::m_parkedWorkerIndices` as a stack
+  - More non-general task paths (up to 8 items) -> check difference in compiled
+  results with span vs not span styles for if even needed/wanted
+
+- Yield update: yielding becomes the context switch
   - Yield directly to the waiting thread from the custom wait primitives rather
   than a plain OS yield, on macOS by passing the target thread instead of
   `MACH_PORT_NULL` to `thread_switch` with the option unchanged
-  - Own TLS and handling fibre local storage
-  - Ensure support for shadow stacks on fibre switching when enabled
-
-- Async support
+  - Async support, with dedicated thread(s) for IO to alert completion
+  - Power saving spin waits with timed low power waits (`TPAUSE`/`UMWAIT` on
+  Intel, `MONITORX`/`MWAITX` on AMD, `WFET` on ARM), through runtime dispatch
 
 - File system abstraction
 
@@ -67,35 +88,69 @@ through so will need adjustment
   test coverage will be cleaner, then add features as they are wanted. This will
   be a drop in support but best to focus on what is needed and come back at a
   later version
+  - Will go for easiest logic with not too much care for speed if it comes at
+  the cost of implementation maintenance since the probes are ran once for the
+  most part
+  - Fill out other memory related probes that mimalloc has
+
+- Topology and affinity
+  - Pin workers to certain cores
+  - Topology aware stealing, threads sharing caches first, replacing the modulo
+  in `tryStealTask`
+  - More even load balancing whilst staying lightweight
+  - Uneven work splitting on hybrid CPUs, by measuring the relative speed of
+  each efficiency class (timing a fixed workload at startup or per class job
+  timings) rather than relying on an OS capacity value, as only Linux exposes
+  one
+  - Dedicated worker threads (main, render, etc.) with config for them
+  - Thread affinities beyond main
+
+- Debug check on how long a task runs, timed from its start to its completion,
+that warns the user to look at that task when it runs too long, as long tasks
+should have yield points or be split into smaller tasks to ensure no task
+starvation
 
 - Review what is exposed as public for the task system and what can moved to
 internal when they ought not be touched, or put in a detail namespace
 
+- Clang thread safety analysis (`-Wthread-safety`)
+  - Mark the lock types (`capability`, `scoped_lockable` on LockGuard)
+  - Mark lock and unlock functions (`acquire`/`release`/`try_acquire`)
+  - Mark shared members (`guarded_by`) and functions that need a lock held or
+  not held (`requires`/`excludes`)
+  - Opt out with `no_thread_safety_analysis` where it can't follow the
+  locking (locks crossing functions, ParkingLot bucket callbacks, atomics),
+  or reshape those functions so it can
+
+- Memory Allocator
+  - Arenas allocator
+  - general allocator: mimalloc for now but later a streamlined port with nice
+  hooks for engine workloads (in particular frame based)
+  - Debug layer
+
+- Proper test and benchmarking framework
+  - Benchmark allocator, probably against mimalloc and jemalloc
+  - Sanitiser presets alongside `debug-tsan`: UBSan (cheap, broadly useful) and
+  ASan (needs poisoning annotations in the engine allocators to see inside
+  them)
+
 - Custom versions of stl vector, string, maps, stack, queue, set, list, and
 other data structures like heaps, trees, graphs, and any others deemed relevant
   - Inline string and inline vector
-  - Consider `-Wpadded` for a pass over struct layout
+  - Own algorithms (`allOf`, `anyOf`, ...) and span in place of `std::ranges`
+  and `<algorithm>`, for debug build speed and compile times
+  - Consider `-Wpadded` for a pass over struct layout so that future packing
+  issues are identified
   - Consider `-Wunsafe-buffer-usage`
   - Try CRC32 (SSE4.2, ARM CRC32) for hashing keys in the custom maps
-  - `TaskSystem::m_parkedWorkerIndices` as the first user of the custom stack,
-  with capacity fixed at the worker count so parking never allocates
   - Enum utilities for the enums to make the loops cleaner and not have so many
   static casts
     - Add a note to style about how count should be split from enum values with
     a newline
 
-- Custom deque for the `TaskPriorityQueue` ready queue
-
-- Extend maths to give support for custom basic algorithms like min, max, clamp,
-round -> keeping to constexpr where possible with possible branching on a
-version for runtime that exploits CPU capabilities
-
-- Reduction in casts around promotion and demotion by providing functions that
-give the desired type returns with the maths helpers
+- Scalar math helpers that are deterministic cross platform
 
 - Add some sorting functions, along with a general one (SIMD where appropriate)
-
-- Get `TaskSlot` to 128 bytes if not already
 
 - Overhaul of ECS -> chunked archtype unless a better solution can be found
   - Replace the `typeid`/`std::type_index` component store lookup with engine
@@ -105,11 +160,14 @@ give the desired type returns with the maths helpers
     tags
 
 - Fixed timestep simulation with an integer nanosecond accumulator and the
-layer phase hooks (fixed pre/post physics, frame, present with interpolation
-alpha), with input buffering once an input system exists
+layer phase hooks
   - Precise sleep for frame pacing: sleep until a per-platform margin before the
   deadline then spin with the CPU pause hint, fixed margins first and adaptive
   from measured overshoot only if needed
+  - Make layers a vector to allow for mod support by allowing it to run on top
+  of the standard engine by attaching a new layer
+  - Hooks with fixed steps for different subsystems like physics, maybe ai, and
+  any others that can be thought of as relevant
 
 - Wall clock (`GetSystemTimePreciseAsFileTime`/`CLOCK_REALTIME`) for log
 timestamps and save dates, as its own `SystemTime` type that never mixes with
@@ -121,14 +179,25 @@ timestamps and save dates, as its own `SystemTime` type that never mixes with
   (benjoffe.com/fast-date-64, BSL-1.0), which needs the high half of a 64x64
   multiply (`__umulh` on MSVC is not `constexpr`, so needs a constant evaluation
   path)
-  - Some 128 bit maths probably
+  - Expand 128 bit maths
 
 - System sleep detection to flag time jumps rather than relying on the max delta
 clamp
 
-- Basic physics system -> profile and test stuff
+- Update worlds to have physics trees
+  - Static interacting and query only that can be generated and stored as files,
+  likely bvh with simd queries
+    - Store as files for less computation at runtime and allow for making best
+    possible tree -> later editor will build these trees but for now will be
+    a slow runtie
+  - Dynamic interacting and query only as AABB trees
+  - Decide on if wanting a kinematic tree, probably not as tree overhead would
+  exceed gains on just scanning an array
 
-- More fleshed out physics system with parallel operation and SIMD backing
+- Basic physics simulation and update boid simulation to see how much
+performance the dynamic trees would gain
+  - If can be bothered even better by adding some static objects into it so can
+  make a full comparison
 
 - Extend graphics support
   - Load Vulkan at runtime (volk or `vkGetInstanceProcAddr`) instead of linking
@@ -156,6 +225,7 @@ clamp
   requirements to run the application
   - Pretty formatting for the system info logs once proper helpers exist (e.g.
   boxes for CPU topology diagrams instead of the plain indented lines)
+  - Pretty byte count size return
   - Move the system info logs off `std::string` to the custom small string so
   they avoid needless early heap allocation
   - Change up the dependency ties: `log.cpp` pulls in the CPU module for the
@@ -194,76 +264,100 @@ clamp
 Considerations rather than planned work:
 
 - Settle what `Engine` owns once its form is explicit
-- Support more layers in `Application`, possibly as a stack -> maybe how
-granting mod support
 - Screen out `FrameTimer`'s raw delta in release builds
 
 ### Task system
 
-Fibre backing may change the shape of the task system significantly, so these
-may change or disappear with it.
-
-- Profile and adjust `TRIVIAL_TASK_PAYLOAD_INLINE_STORAGE_SIZE`
-- Measure `TaskState` size, padding and alignment across platforms (with custom
-types ought to be same across all of them)
-- Test the task system's types for cache optimisation
-- Avoid the `uint32_t` casts for shifts in `TaskState`
-- Benchmark reusing `TaskState` across tasks (reset on launch and retire)
-against constructing and destroying it in `TaskSlot`'s storage each time. Reuse
-keeps the vectors' capacity, so it avoids reallocating, but the slots should not
-hold on to extra vector length needlessly. See about tidying up the task state
-as a part of this too - may be able to drop it with pure reliance on the key to
-help get down to 128
-- Dedicated worker threads (main, render, etc.) with config for them
-- Thread affinities beyond main
-- change the thread concurrency default from
-`std::thread::hardware_concurrency()` to the CPU module's counts (available
-and quota). With that change also consider making `Thread::id()` a
-`std::size_t`, as it no longer has to match `hardware_concurrency()` and is used
-as a `std::size_t` subscript
-- More non-general task paths -> check difference in compiled results with span
-vs not span styles for if even needed/wanted
-- More even load balancing in `tryStealTask` whilst staying lightweight, maybe
-a custom hash
-- Thread local completion dependant vectors to reduce allocations
-- Consider reducing the scope handle size in `TaskLaunchOptions`
+- Proper automatic handle release, mark a flag on destruction (i.e. not some
+reference counted form)
+  - Add `TRIVIAL_LIFETIMEBOUND` to `Task<T>::getResult()`
+  - Add `[[clang::trivial_abi]]` to `Task<T>`
 - `TaskSystem::m_workers` from `std::deque` to `HeapArray`, as the workers are
 fixed at construction and never move
+- Keep thread and worker ids 32 bit, moving the `std::size_t` uses to
+`uint32_t` once the custom types allow `uint32_t` indexing for arrays and such
+
+Not important, for when there is nothing better to do:
+
+- Surface errors from thread entry routines
+- Compile time fixed thread count option, allowing inline forms such as a static
+`ParkingLot`
+  - A lazy initialisation singleton is not pursued, since the gain from one less
+  pointer indirection is insignificant compared to the rest of the function and
+  it would make the behaviour less clean and consistent, and the global will
+  likely be in a lower cache level so fetching is quick anyway
 
 ### Memory
 
 - Tune the shifts in `memory_config.h`
-- Plan migration of segment kind to operate on a higher level (i.e. the
-different higher level allocators with some kind of debug layer)
-- Named structs for safety in `SegmentAllocator`'s internal functions
-- Pointer arithmetic functions so there are not so many NOLINTs (about 80 for
-`pro-bounds-pointer-arithmetic`, `pro-type-reinterpret-cast` and
-`no-int-to-ptr`), each holding its one suppression:
-  - Byte offsets (`static_cast<char*>(p) + n` and `- n`): `SegmentAllocator`,
-  the virtual memory and segment metadata files, `ThreadStackAllocator`
-  - Pointer to address (`reinterpret_cast<std::uintptr_t>`) for alignment
-  checks and masking: the virtual memory files, `SegmentAllocator`,
-  `ParkingLot`'s key, `EscalatingLock`
-  - Address back to pointer: `EscalatingLock`'s queue head
-  - Aligning a pointer down to its segment: `segment_allocator.h`
-  - Typed views over raw memory (`reinterpret_cast<T*>(cursor)`):
-  `SegmentAllocator`'s bitmaps and records, `TaskSlot` and `TaskPayload`
-  storage
-  - Indexing raw pointer arrays, which could become spans instead:
-  `SegmentAllocator`'s bitmaps and records
-- SIMD the cached run search once runtime dispatch exists and a workload needs
-it
-- Verify the Linux large page size calculation in `virtual_memory.h`
-- Plain reserve function in `virtual_memory.h` for page aligned requests (such
-as the CPU topology tables), so they skip `reserveAligned`'s over reserve and
-trim
-- Get rid of the `MADV_FREE` probe, have it error, or decide on keeping it and
-lowering the Linux floor
+- Review pointer casts
+- Consider a `TRIVIAL_BIT_CAST` in `compiler.h` over `__builtin_bit_cast`
+  (Clang, GCC 11+, MSVC 19.27+), as `std::bit_cast` is a real call at `-O0`
+- Large and huge os page support
 - Expand the memory probe
+  - See mimalloc as a good reference for these
+- A known memory size branch (e.g. consoles with a fixed memory size) to drop
+the memory detected capabilities global
 - Group engine specific allocations for memory efficiency, especially what is
 meant to be read only (made to error on write), consuming the metadata and the
 like for engine components such as the CPU topology and the allocators' memory
 related data
+
+#### Allocation
+
+- General purpose allocator: a streamlined C++ port of mimalloc (started on the
+`gpa` branch which is not likely on github until a useful version is finished)
+  - Limiting it to engine threads gained little, the real gains are from cutting
+  back capabilities due to engine based constrictions and workload patterns
+  - Do in the port:
+    - No system calls in frames: budgeted purging from the engine tick or
+    background threads, commit ahead at loading screen
+    - Debug layer: debug bitmap, quarantine, fill patterns, call stacks, leak
+    report
+    - Per system stats and budgets, and allocation trace recording
+    - Any optimisation around a fixed number of engine threads
+  - Deferred until a full engine can be benchmarked (recorded traces replayed
+  against mimalloc: frame time p99 and worst case, resident memory over long
+  sessions, remote free rate, fragmentation):
+    - One large reservation, free as subtract and shift instead of the page map
+    (will also save in vmaps)
+    - Foreign threads get a reusable set of theaps
+    - Frame mode: slow paths only use committed memory
+    - Size classes from recorded allocation histograms
+    - Batched remote frees flushed at task boundaries (as snmalloc)
+    - Cache colouring, the 128 byte page metadata split, transparent huge pages
+    - Level lifetime heaps
+    - Replacing C `malloc` too: Linux only trial first (macOS needs malloc
+    zones, Windows cannot with static linking), and it means covering the whole
+    `malloc` family on every platform
+- Different allocators per usage pattern (frame arenas, pools, level heaps,
+growable regions, an allocator designed for one over large virtual memory
+allocation to reduce moves on important objects)
+- A tracking or likely better probe on process memory for use against a memory
+pressure flag to signal systems to cutback on memory
+- Fix linux container memory probe to be for the container not system
+- Test the flag for flickering when commits and decommits race around the
+  threshold, and consider hysteresis (separate set and clear thresholds)
+  - If the shared counter shows contention, track per thread in thread local
+  counters instead and merge them into the global on the engine tick
+- Cache colouring: blocks handed out at large power of two alignments put their
+hot starts in the same cache sets, so offset their starts in cache line steps
+  - A shared stateless helper in core memory, `cacheOffset(index, range)`,
+  using mimalloc's mapping (Fibonacci hash of the index, built on
+  `hash::fibonacciHash`), scaled to `TRIVIAL_PLATFORM_FALSE_SHARING_ALIGNMENT`
+  (128 byte) steps on every platform, as x86 prefetches lines in 128 byte pairs
+  and mimalloc's `MI_PAGE_CACHE_OFFSET_UNIT` is 128 too
+  - Each allocator picks its own index: thread stacks (the thread id, offsetting
+  the stack start in `allocateStack`), then pools and slot arrays (the slot
+  index)
+  - Mainly helps L1 (and x86 4K aliasing), L2 spreading comes from the
+  addresses themselves
+- `fillPattern` in `memory_ops.h` for raw byte patterns over 8 bytes, using a
+doubling copy (and SIMD splats for widths that divide the vector), as arrays
+of structs use a typed fill instead
+- Checked `copy(std::span<T> destination, std::span<const T> source)` in
+`memory_ops.h` that asserts the source fits, taking the capacity from the span,
+alongside the unchecked byte `copy`
 
 ### CPU
 
@@ -358,31 +452,18 @@ assembly works around `__get_cpuid`, which takes no subleaf)
 
 ### Multithreading
 
+- RW Lock (see about using for helping moves, e.g. custom vector)
 - Get commit hash not dates read for parking lot
 - `Mutex` fairness without timers
-- Power saving spin waits with timed low power waits (`TPAUSE`/`UMWAIT` on
-Intel, `MONITORX`/`MWAITX` on AMD, `WFET` on ARM), through runtime dispatch
-- Uneven work splitting on hybrid CPUs, by measuring the relative speed of each
-efficiency class (timing a fixed workload at startup or per class job timings)
-rather than relying on an OS capacity value, as only Linux exposes one
 - Use the inline vector for `ParkingLot::unparkAll`'s wake batch instead of the
 fixed batch with extra waiters woken under the bucket lock
   - Template option for the inline vector's allocation to be direct OS calls
   for a page rather than the engine allocators (allocating through those under
   a bucket lock can park on the `ParkingLot` itself)
-    - Or maybe change segment allocator lock not held to parking lot, e.g. spin
-    lock
   - Still keep handling for failed allocation (wake under the lock)
   - It should be noted that this should only be reviewed properly once the fibre
   approach is implemented due to the impact that might have on locks
 - Move `Thread`'s stack allocator member to a global
-- Surface errors from thread entry routines
-- Compile time fixed thread count option, allowing inline forms such as a static
-`ParkingLot`
-  - A lazy initialisation singleton is not pursued, since the gain from one less
-  pointer indirection is insignificant compared to the rest of the function and
-  it would make the behaviour less clean and consistent, and the global will
-  likely be in a lower cache level so fetching is quick anyway
 
 ### Maths
 
@@ -404,34 +485,27 @@ epsilon, infinity and max when doing so
   `clamp`, `floor` etc.)
 - `Mat3` class
 - Maths helpers (maybe more maybe less)
-  - `nearlyEqual` on the maths classes for approximate comparison
-    - Turn on `-Wfloat-equal` and deal with any bits that would want
-     suppression
-  - `min`, `max`, `clamp` and `minMax` (`<algorithm>`)
+  - Turn on `-Wfloat-equal` (the maths classes all have `nearlyEqual` now)
+  and deal with any bits that would want suppression
+  - `minMax` (`<algorithm>`)
   - `abs`, `sign`, `floor`, `ceil`, `round` and `sqrt` (`<cmath>`), as
   `constexpr` where the standard ones are not
   - `lerp` and `midpoint` (`<cmath>`, `<numeric>`), plus `inverseLerp`, `remap`
   and `smoothstep`
   - `gcd` and `lcm` (`<numeric>`)
-  - Power of two checks and rounding, and alignment helpers (`<bit>`)
-  - Bit functions (`popcount`, `countrZero`, `countlZero`, `bitCeil`,
-  `bitWidth`) returning desired types so call sites lose their `static_cast`s
+  - `bitCeil` (rounding up to a power of two) in `bits.h`, returning the
+  desired type like the other bit functions
+  - Benchmark whether any `bits.h` function is worth runtime dispatching
   - Bit maths helpers that do as much as they can at compile time and are
   templated over the unsigned integer sizes (8, 16, 32 and 64 bit) so the same
-  call works on any register or packed field:
+  call works on any register or packed field - bitmap type:
     - `extractBits(value, highBit, lowBit)` and `insertBits(value, field,
     highBit, lowBit)` for reading and writing a packed field, e.g. the task
     state's packed status, priority, affinity and lifetime
-    - `bitMask(width)` and `bitRangeMask(highBit, lowBit)`, valid up to the full
-    width
-    - `isBitSet`, `setBit`, `clearBit` and `toggleBit` on a value, plus bitmap
-    versions over a span of words, replacing `SegmentAllocator`'s own bitmap
-    functions, `FeatureSet`'s word masks, the CPUID bit tests in
-    `cpu_probe_x86_64.cpp` and the affinity bit tests in `thread_linux.cpp` and
-    `cpu_probe_windows.cpp`
-    - `lowestSetBit` (`x & -x`) and `clearLowestSetBit` (`x & (x - 1)`), and
-    iterating the set bits of a mask, e.g. walking affinity and group masks
-    - `countlOne`, `countrOne`, `rotl`, `rotr` and `byteswap` (`<bit>`)
+    - `bitMask(width)`, valid up to the full width
+    - `isBitSet`, `setBit`, `clearBit` and `toggleBit`
+    - Iterating the set bits of a mask, e.g. walking affinity and group masks
+    - `rotl`, `rotr` and `byteswap` (`<bit>`)
     - `signExtend(value, bits)` for signed packed fields
     - `reverseBits` and `parity`, if a use comes up
     - Morton encoding (interleaving the bits of two or three coordinates), for

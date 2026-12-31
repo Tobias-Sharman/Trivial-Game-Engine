@@ -7,10 +7,11 @@ Diagnostics:
     IgnoreHeader:
       - '[/\]trivial_user_config\.h'
       - /_time\.h
-      - /mach/(arm|i386)/kern_return\.h
+      - /mach/(arm|i386)/(kern_return|vm_types)\.h
       - /sys/_pthread/.*
       - /sys/_types/.*
       - /bits/.*
+      - /linux/sysinfo\.h
       - '[/\]um[/\](synch|memory|processthreads|processtopology|errhandling|handle|sysinfo|libloader|securitybase|profile)api\.h'
       - '[/\]um[/\](jobapi2|wow64apiset)\.h'
       - '[/\]um[/\](winnt|WinBase|minwinbase)\.h'
